@@ -63,7 +63,11 @@ android {
         applicationId = "org.cliprelay"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1  // Auto-incremented by Play plugin's resolutionStrategy
+        // Auto-incremented by the Play plugin's resolutionStrategy when publishing; for builds
+        // without Play credentials use the commit count so newer local builds upgrade in place.
+        versionCode = if (playServiceAccountFile != null) 1 else providers.exec {
+            commandLine("git", "rev-list", "--count", "HEAD")
+        }.standardOutput.asText.get().trim().toInt()
         versionName = file("../VERSION").readText().trim()
 
         val gitHash = providers.exec {
@@ -124,6 +128,9 @@ android {
 }
 
 play {
+    // Without Play credentials (forks, local release builds) skip the Play version-code
+    // lookup entirely; versionCode then comes from the git commit count (see defaultConfig).
+    enabled.set(playServiceAccountFile != null)
     defaultToAppBundles.set(true)
     track.set(playTrack)
     resolutionStrategy.set(com.github.triplet.gradle.androidpublisher.ResolutionStrategy.AUTO)
