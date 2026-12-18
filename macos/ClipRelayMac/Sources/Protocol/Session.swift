@@ -15,6 +15,26 @@ protocol SettingsProvider: AnyObject {
     func setRichMediaEnabled(_ enabled: Bool, changedAt: Int64)
 }
 
+// MARK: - File Transfer Types
+
+/// A file queued for sending. `open` is called on a background thread when streaming starts.
+struct OutboundFile {
+    let transferId: String
+    let name: String
+    let mimeType: String
+    let size: Int64
+    let open: () throws -> FileHandle
+}
+
+/// Destination for an inbound file, provided by the app layer.
+protocol InboundFileSink: AnyObject {
+    func write(_ data: Data) throws
+    /// Finalize (close + move into place). Returns the final location.
+    func commit() throws -> URL?
+    /// Discard the partial file. Safe to call after a failed commit.
+    func abort()
+}
+
 // MARK: - Session Delegate
 
 protocol SessionDelegate: AnyObject {
@@ -27,6 +47,14 @@ protocol SessionDelegate: AnyObject {
     func session(_ session: Session, didChangeRichMediaSetting enabled: Bool)
     func session(_ session: Session, didReceiveImage data: Data, contentType: String, hash: String)
     func session(_ session: Session, imageWasRejected reason: String)
+
+    // File transfer (may be called from background threads)
+    func session(_ session: Session, openFileSinkFor transferId: String, name: String, mimeType: String, size: Int64) -> InboundFileSink?
+    func session(_ session: Session, fileProgress transferId: String, name: String, bytes: Int64, total: Int64, outbound: Bool)
+    func session(_ session: Session, fileSent transferId: String, name: String)
+    func session(_ session: Session, fileSendFailed transferId: String, name: String, reason: String)
+    func session(_ session: Session, fileReceived transferId: String, name: String, location: URL?)
+    func session(_ session: Session, fileReceiveFailed transferId: String, name: String, reason: String)
 }
 
 extension SessionDelegate {
@@ -34,6 +62,12 @@ extension SessionDelegate {
     func session(_ session: Session, didReceiveImage data: Data, contentType: String, hash: String) {}
     func session(_ session: Session, imageWasRejected reason: String) {}
     func session(_ session: Session, imageSendFailed reason: String) {}
+    func session(_ session: Session, openFileSinkFor transferId: String, name: String, mimeType: String, size: Int64) -> InboundFileSink? { nil }
+    func session(_ session: Session, fileProgress transferId: String, name: String, bytes: Int64, total: Int64, outbound: Bool) {}
+    func session(_ session: Session, fileSent transferId: String, name: String) {}
+    func session(_ session: Session, fileSendFailed transferId: String, name: String, reason: String) {}
+    func session(_ session: Session, fileReceived transferId: String, name: String, location: URL?) {}
+    func session(_ session: Session, fileReceiveFailed transferId: String, name: String, reason: String) {}
 }
 
 // MARK: - Session Errors
@@ -104,6 +138,14 @@ final class Session {
     private var imageQueue: [(Data, String)] = []
     private var configUpdateQueue: [Message] = []
     private let queueLock = NSLock()
+
+    /// Queue of outbound files (sent one at a time).
+    private var fileQueue: [OutboundFile] = []
+    /// True while an outbound file streams over TCP (gates the next file OFFER). Guarded by queueLock.
+    private var outboundFileBusy = false
+
+    /// True once the peer's HELLO/WELCOME advertised the "file" feature.
+    private(set) var remoteSupportsFiles = false
 
     /// Active TCP image receiver, if any (for cancellation on new inbound offer).
     private var activeReceiver: TcpImageReceiver?
@@ -299,6 +341,12 @@ final class Session {
                     continue
                 }
 
+                // Check for queued file transfers (one in flight at a time)
+                if let file = dequeueFile() {
+                    try doSendFileOffer(file)
+                    continue
+                }
+
                 // Check for queued image transfers
                 if let imageItem = dequeueImage() {
                     try doSendImage(imageItem.0, contentType: imageItem.1)
@@ -329,6 +377,7 @@ final class Session {
             lock.unlock()
             inputStream.close()
             outputStream.close()
+            failQueuedFiles(reason: "Disconnected")
             delegate?.session(self, didFailWithError: error)
         }
     }
@@ -349,6 +398,9 @@ final class Session {
         switch msg.type {
         case .offer:
             if let json = try? JSONSerialization.jsonObject(with: msg.payload) as? [String: Any],
+               json["kind"] as? String == "file" {
+                try handleInboundFileOffer(json)
+            } else if let json = try? JSONSerialization.jsonObject(with: msg.payload) as? [String: Any],
                let type = json["type"] as? String, type.hasPrefix("image/") {
                 try handleInboundImageOffer(msg)
             } else {
@@ -579,6 +631,249 @@ final class Session {
         }
     }
 
+    // MARK: - Outbound File Transfer
+
+    /// Queue a file for sending. Thread-safe. Returns false when the session is closed or
+    /// the peer does not support file transfer (older app version).
+    @discardableResult
+    func sendFile(_ file: OutboundFile) -> Bool {
+        guard !closed, remoteSupportsFiles else { return false }
+        queueLock.lock()
+        fileQueue.append(file)
+        queueLock.unlock()
+        return true
+    }
+
+    private func dequeueFile() -> OutboundFile? {
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        if outboundFileBusy || fileQueue.isEmpty { return nil }
+        return fileQueue.removeFirst()
+    }
+
+    private func setOutboundFileBusy(_ busy: Bool) {
+        queueLock.lock()
+        outboundFileBusy = busy
+        queueLock.unlock()
+    }
+
+    private func failQueuedFiles(reason: String) {
+        queueLock.lock()
+        let pending = fileQueue
+        fileQueue.removeAll()
+        queueLock.unlock()
+        for f in pending {
+            delegate?.session(self, fileSendFailed: f.transferId, name: f.name, reason: reason)
+        }
+    }
+
+    /// Send OFFER and await ACCEPT over BLE, then stream over TCP on a background thread
+    /// so the BLE session stays responsive during long transfers.
+    private func doSendFileOffer(_ file: OutboundFile) throws {
+        guard let key = sessionKey else {
+            throw SessionError.protocolError("No session key available")
+        }
+        guard let senderIp = LocalNetworkAddress.getLocalIPv4Address() else {
+            delegate?.session(self, fileSendFailed: file.transferId, name: file.name,
+                              reason: "This Mac is not connected to Wi-Fi")
+            return
+        }
+        let offerJSON: [String: Any] = [
+            "kind": "file",
+            "transferId": file.transferId,
+            "name": file.name,
+            "type": file.mimeType,
+            "size": file.size,
+            "senderIp": senderIp,
+            "supportsNonce": true
+        ]
+        try writeMessage(Message(type: .offer, payload: try JSONSerialization.data(withJSONObject: offerJSON)))
+
+        let response = try readWithConfigUpdates(timeout: transferTimeoutSeconds)
+        let json = (try? JSONSerialization.jsonObject(with: response.payload) as? [String: Any]) ?? [:]
+        switch response.type {
+        case .accept:
+            guard let host = json["tcpHost"] as? String, let port = json["tcpPort"] as? Int else {
+                throw SessionError.protocolError("Invalid ACCEPT payload for file")
+            }
+            let nonce = (json["tcpNonce"] as? String).flatMap { E2ECrypto.hexToData($0) }
+            setOutboundFileBusy(true)
+            let thread = Thread { [self] in
+                defer { setOutboundFileBusy(false) }
+                streamFile(file, key: key, host: host, port: UInt16(port), nonce: nonce)
+            }
+            thread.name = "file-send"
+            thread.start()
+        case .reject:
+            let reason = json["reason"] as? String ?? "unknown"
+            logger.notice("File rejected: \(reason)")
+            delegate?.session(self, fileSendFailed: file.transferId, name: file.name,
+                              reason: Session.rejectReasonText(reason))
+        case .error:
+            let code = json["code"] as? String ?? "unknown"
+            delegate?.session(self, fileSendFailed: file.transferId, name: file.name,
+                              reason: "Receiver error: \(code)")
+        default:
+            throw SessionError.unexpectedMessage("Expected ACCEPT, REJECT, or ERROR, got \(response.type)")
+        }
+    }
+
+    private func streamFile(_ file: OutboundFile, key: SymmetricKey, host: String, port: UInt16, nonce: Data?) {
+        var fd: Int32 = -1
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        do {
+            var lastError: Error?
+            for attempt in 1...2 {
+                do {
+                    fd = try TcpImageSender.connect(host: host, port: port,
+                                                    sourceIp: LocalNetworkAddress.getLocalIPv4Address())
+                    lastError = nil
+                    break
+                } catch {
+                    lastError = error
+                    if attempt < 2 { Thread.sleep(forTimeInterval: 0.5) }
+                }
+            }
+            if lastError != nil || fd < 0 {
+                throw TcpTransferError.sendFailed("Could not reach the phone. Make sure both devices are on the same Wi-Fi network.")
+            }
+            SocketIO.setTimeouts(fd: fd, receiveMs: 60_000, sendMs: 60_000)
+            if let nonce { try SocketIO.writeAll(fd: fd, data: nonce) }
+
+            let handle = try file.open()
+            defer { try? handle.close() }
+            try FileStreamCodec.send(
+                size: file.size, key: key,
+                read: { n in try handle.read(upToCount: n) ?? Data() },
+                write: { try SocketIO.writeAll(fd: fd, data: $0) },
+                progress: { [weak self] sent in
+                    guard let self else { return }
+                    self.delegate?.session(self, fileProgress: file.transferId, name: file.name,
+                                           bytes: sent, total: file.size, outbound: true)
+                }
+            )
+            // Receiver answers once the file is verified and saved.
+            SocketIO.setTimeouts(fd: fd, receiveMs: 120_000, sendMs: 60_000)
+            let ack = try SocketIO.readExactly(fd: fd, count: 1)
+            if ack.first == FileStreamCodec.ackOK {
+                delegate?.session(self, fileSent: file.transferId, name: file.name)
+            } else {
+                delegate?.session(self, fileSendFailed: file.transferId, name: file.name,
+                                  reason: "The phone could not save the file")
+            }
+        } catch {
+            logger.warning("File send failed: \(error.localizedDescription)")
+            delegate?.session(self, fileSendFailed: file.transferId, name: file.name,
+                              reason: error.localizedDescription)
+        }
+    }
+
+    static func rejectReasonText(_ reason: String) -> String {
+        switch reason {
+        case "size_exceeded": return "File is too large"
+        case "storage_unavailable": return "The other device could not store the file"
+        default: return "Rejected by the other device (\(reason))"
+        }
+    }
+
+    // MARK: - Inbound File Transfer
+
+    private func handleInboundFileOffer(_ json: [String: Any]) throws {
+        let transferId = json["transferId"] as? String ?? ""
+        let name = Session.sanitizeFileName(json["name"] as? String ?? "")
+        let mimeType = (json["type"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "application/octet-stream"
+        let size = (json["size"] as? NSNumber)?.int64Value ?? -1
+
+        func reply(_ type: MessageType, _ fields: [String: Any]) throws {
+            var obj = fields
+            obj["transferId"] = transferId
+            try writeMessage(Message(type: type, payload: try JSONSerialization.data(withJSONObject: obj)))
+        }
+
+        guard size >= 0, size <= FileStreamCodec.maxFileSize else {
+            try reply(.reject, ["reason": "size_exceeded"])
+            return
+        }
+        guard let key = sessionKey else {
+            throw SessionError.protocolError("No session key available")
+        }
+        guard let sink = delegate?.session(self, openFileSinkFor: transferId, name: name, mimeType: mimeType, size: size) else {
+            try reply(.reject, ["reason": "storage_unavailable"])
+            return
+        }
+
+        var nonceBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, 16, &nonceBytes)
+        let nonce = Data(nonceBytes)
+        let receiver = TcpImageReceiver(expectedSize: 0, allowedSenderIp: nil, tcpNonce: nonce,
+                                        noConnectionTimeoutMs: 30_000, transferTimeoutMs: 60_000)
+        let serverInfo: TcpServerInfo
+        do {
+            serverInfo = try receiver.start()
+        } catch {
+            sink.abort()
+            try reply(.error, ["code": "server_start_failed"])
+            return
+        }
+        try reply(.accept, [
+            "tcpHost": serverInfo.host,
+            "tcpPort": Int(serverInfo.port),
+            "tcpNonce": nonce.map { String(format: "%02x", $0) }.joined()
+        ])
+
+        let thread = Thread { [self] in
+            var fd: Int32 = -1
+            defer {
+                if fd >= 0 { Darwin.close(fd) }
+                receiver.closeServer()
+            }
+            do {
+                fd = try receiver.acceptClient()
+                receiver.closeServer()
+                SocketIO.setTimeouts(fd: fd, receiveMs: 60_000, sendMs: 30_000)
+                let clientFd = fd
+                try FileStreamCodec.receive(
+                    size: size, key: key,
+                    readExactly: { try SocketIO.readExactly(fd: clientFd, count: $0) },
+                    write: { try sink.write($0) },
+                    progress: { [weak self] received in
+                        guard let self else { return }
+                        self.delegate?.session(self, fileProgress: transferId, name: name,
+                                               bytes: received, total: size, outbound: false)
+                    }
+                )
+                let location = try sink.commit()
+                try? SocketIO.writeAll(fd: fd, data: Data([FileStreamCodec.ackOK]))
+                delegate?.session(self, fileReceived: transferId, name: location?.lastPathComponent ?? name, location: location)
+            } catch {
+                logger.warning("File receive failed: \(error.localizedDescription)")
+                sink.abort()
+                if fd >= 0 { try? SocketIO.writeAll(fd: fd, data: Data([FileStreamCodec.ackFail])) }
+                delegate?.session(self, fileReceiveFailed: transferId, name: name, reason: error.localizedDescription)
+            }
+        }
+        thread.name = "file-receive"
+        thread.start()
+    }
+
+    /// Strip path components and control characters so a peer can't escape the download folder.
+    static func sanitizeFileName(_ raw: String) -> String {
+        let base = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+        var cleaned = String(base.unicodeScalars.filter { $0.value >= 0x20 && $0 != ":" && $0.value != 0x7f }
+            .map(Character.init))
+            .trimmingCharacters(in: .whitespaces)
+        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        if cleaned.count > 180 {
+            let ext = (cleaned as NSString).pathExtension
+            if !ext.isEmpty && ext.count <= 10 {
+                cleaned = String(cleaned.prefix(170)) + "." + ext
+            } else {
+                cleaned = String(cleaned.prefix(180))
+            }
+        }
+        return cleaned.isEmpty ? "file" : cleaned
+    }
+
     // MARK: - Inbound Image Transfer
 
     private func handleInboundImageOffer(_ msg: Message) throws {
@@ -748,6 +1043,7 @@ final class Session {
         sessionKey = nil
         inputStream.close()
         outputStream.close()
+        failQueuedFiles(reason: "Disconnected")
     }
 
     // MARK: - Helpers
@@ -823,6 +1119,9 @@ final class Session {
             obj["auth"] = authHex
         }
 
+        // Optional capabilities understood by this client (ignored by older peers)
+        obj["features"] = ["file"]
+
         // Include settings if available
         if let sp = settingsProvider {
             let settings: [String: Any] = [
@@ -847,6 +1146,7 @@ final class Session {
             throw SessionError.versionMismatch(version)
         }
         remoteName = json["name"] as? String
+        remoteSupportsFiles = (json["features"] as? [String])?.contains("file") ?? false
 
         // Validate ephemeral key
         guard let ekHex = json["ek"] as? String,

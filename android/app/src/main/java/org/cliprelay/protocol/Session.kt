@@ -3,10 +3,12 @@ package org.cliprelay.protocol
 // Manages a single L2CAP protocol session: handshake, clipboard offer/accept, and payload transfer.
 
 import org.cliprelay.crypto.E2ECrypto
+import org.cliprelay.tcp.FileStreamCodec
 import org.cliprelay.tcp.NetworkUtil
 import org.cliprelay.tcp.TcpImageReceiver
 import org.cliprelay.tcp.TcpImageSender
 import org.cliprelay.tcp.TcpTransferException
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
 import java.io.OutputStream
@@ -25,6 +27,26 @@ interface SettingsProvider {
     fun isRichMediaEnabled(): Boolean
     fun getRichMediaEnabledChangedAt(): Long
     fun setRichMediaEnabled(enabled: Boolean, changedAt: Long)
+}
+
+// ── File transfer ───────────────────────────────────────────────────
+
+/** A file queued for sending. [open] is called on a background thread when streaming starts. */
+class OutboundFile(
+    val transferId: String,
+    val name: String,
+    val mimeType: String,
+    val size: Long,
+    val open: () -> InputStream,
+)
+
+/** Destination for an inbound file, provided by the platform layer. */
+interface InboundFileSink {
+    val output: java.io.OutputStream
+    /** Finalize the file (close + publish). Returns a user-facing location (e.g. content URI) or null. */
+    fun commit(): String?
+    /** Discard the partial file. Must be safe to call after a failed commit. */
+    fun abort()
 }
 
 // ── Session Mode ──────────────────────────────────────────────────────
@@ -106,6 +128,17 @@ class Session(
 
     /** Queue of outbound CONFIG_UPDATE messages. */
     private val configUpdateQueue = LinkedBlockingQueue<Message>()
+
+    /** Queue of outbound file transfers (sent one at a time). */
+    private val fileQueue = LinkedBlockingQueue<OutboundFile>()
+
+    /** True while an outbound file is streaming over TCP (gates the next file OFFER). */
+    private val outboundFileBusy = AtomicBoolean(false)
+
+    /** True once the peer's HELLO/WELCOME advertised the "file" feature. */
+    @Volatile
+    var remoteSupportsFiles: Boolean = false
+        private set
 
     /** Active TCP image receiver, if any (for cancellation on new inbound offer). */
     private var activeReceiver: TcpImageReceiver? = null
@@ -282,6 +315,15 @@ class Session(
                     continue
                 }
 
+                // Check for queued file transfers (one in flight at a time)
+                if (!outboundFileBusy.get()) {
+                    val file = fileQueue.poll()
+                    if (file != null) {
+                        doSendFileOffer(file)
+                        continue
+                    }
+                }
+
                 // Check for queued image transfers
                 val imageItem = imageQueue.poll()
                 if (imageItem != null) {
@@ -310,6 +352,7 @@ class Session(
             if (closed.compareAndSet(false, true)) {
                 try { input.close() } catch (_: Exception) {}
                 try { output.close() } catch (_: Exception) {}
+                failQueuedFiles("Disconnected")
                 callback.onSessionError(e)
             }
         }
@@ -339,7 +382,9 @@ class Session(
             MessageType.OFFER -> {
                 val json = JSONObject(String(msg.payload))
                 val type = json.optString("type", "text/plain")
-                if (type.startsWith("image/")) {
+                if (json.optString("kind") == "file") {
+                    handleInboundFileOffer(json)
+                } else if (type.startsWith("image/")) {
                     handleInboundImageOffer(msg)
                 } else {
                     handleInboundOffer(msg)
@@ -506,6 +551,219 @@ class Session(
                 Log.w(tag, "Image error from receiver: $code")
             }
             else -> throw ProtocolException("Expected ACCEPT, REJECT, or ERROR, got ${response.type}")
+        }
+    }
+
+    // ── Outbound file transfer ───────────────────────────────────────
+
+    /**
+     * Queue a file for sending. Thread-safe. Returns false when the session is closed
+     * or the peer does not support file transfer (older app version).
+     */
+    fun sendFile(file: OutboundFile): Boolean {
+        if (closed.get() || !remoteSupportsFiles) return false
+        fileQueue.put(file)
+        return true
+    }
+
+    private fun failQueuedFiles(reason: String) {
+        while (true) {
+            val f = fileQueue.poll() ?: break
+            callback.onFileSendFailed(f.transferId, f.name, reason)
+        }
+    }
+
+    /**
+     * Send the OFFER and wait for ACCEPT over BLE, then stream the file over TCP on a
+     * background thread so the BLE session stays responsive during long transfers.
+     */
+    private fun doSendFileOffer(file: OutboundFile) {
+        val key = sessionKey ?: throw ProtocolException("No session key available")
+        val senderIp = NetworkUtil.getLocalIpAddress()
+        if (senderIp == null) {
+            callback.onFileSendFailed(file.transferId, file.name, "Not connected to Wi-Fi")
+            return
+        }
+
+        val offerJson = JSONObject().apply {
+            put("kind", "file")
+            put("transferId", file.transferId)
+            put("name", file.name)
+            put("type", file.mimeType)
+            put("size", file.size)
+            put("senderIp", senderIp)
+            put("supportsNonce", true)
+        }
+        MessageCodec.write(output, Message(MessageType.OFFER, offerJson.toString().toByteArray()))
+
+        val response = readWithConfigUpdates(transferTimeoutMs)
+        when (response.type) {
+            MessageType.ACCEPT -> {
+                val acceptJson = JSONObject(String(response.payload))
+                val tcpHost = acceptJson.getString("tcpHost")
+                val tcpPort = acceptJson.getInt("tcpPort")
+                val tcpNonce = acceptJson.optString("tcpNonce").takeIf { it.isNotEmpty() }
+                    ?.let { E2ECrypto.hexToBytes(it) }
+                outboundFileBusy.set(true)
+                Thread({
+                    try {
+                        streamFile(file, key, tcpHost, tcpPort, tcpNonce)
+                    } finally {
+                        outboundFileBusy.set(false)
+                    }
+                }, "file-send").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+            MessageType.REJECT -> {
+                val reason = JSONObject(String(response.payload)).optString("reason", "unknown")
+                Log.i(tag, "File rejected: $reason")
+                callback.onFileSendFailed(file.transferId, file.name, rejectReasonText(reason))
+            }
+            MessageType.ERROR -> {
+                val code = JSONObject(String(response.payload)).optString("code", "unknown")
+                callback.onFileSendFailed(file.transferId, file.name, "Receiver error: $code")
+            }
+            else -> throw ProtocolException("Expected ACCEPT, REJECT, or ERROR, got ${response.type}")
+        }
+    }
+
+    private fun streamFile(file: OutboundFile, key: SecretKey, host: String, port: Int, nonce: ByteArray?) {
+        var socket: java.net.Socket? = null
+        try {
+            var lastError: Exception? = null
+            for (attempt in 1..2) {
+                try {
+                    socket = TcpImageSender.connect(host, port, NetworkUtil.getLocalIpAddress())
+                    lastError = null
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    if (attempt < 2) Thread.sleep(500)
+                }
+            }
+            val s = socket ?: throw TcpTransferException(
+                "Could not reach the other device. Make sure both are on the same Wi-Fi network.",
+                lastError
+            )
+            s.soTimeout = 60_000
+            val out = java.io.BufferedOutputStream(s.getOutputStream(), 64 * 1024)
+            if (nonce != null) out.write(nonce)
+            file.open().use { source ->
+                FileStreamCodec.send(source, file.size, key, out) { sent ->
+                    callback.onFileProgress(file.transferId, file.name, sent, file.size, outbound = true)
+                }
+            }
+            out.flush()
+            // Receiver answers once the file is verified and saved.
+            s.soTimeout = 120_000
+            val ack = s.getInputStream().read()
+            if (ack == FileStreamCodec.ACK_OK) {
+                callback.onFileSent(file.transferId, file.name)
+            } else {
+                callback.onFileSendFailed(file.transferId, file.name, "The other device could not save the file")
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "File send failed: ${e.message}")
+            callback.onFileSendFailed(file.transferId, file.name, e.message ?: "Transfer failed")
+        } finally {
+            try { socket?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun rejectReasonText(reason: String): String = when (reason) {
+        "size_exceeded" -> "File is too large"
+        "storage_unavailable" -> "The other device could not store the file"
+        else -> "Rejected by the other device ($reason)"
+    }
+
+    // ── Inbound file transfer ────────────────────────────────────────
+
+    private fun handleInboundFileOffer(json: JSONObject) {
+        val transferId = json.optString("transferId", "")
+        val name = sanitizeFileName(json.optString("name", ""))
+        val mimeType = json.optString("type", "application/octet-stream")
+            .ifEmpty { "application/octet-stream" }
+        val size = json.optLong("size", -1)
+
+        fun reply(type: MessageType, vararg fields: Pair<String, Any>) {
+            val obj = JSONObject().apply {
+                put("transferId", transferId)
+                fields.forEach { (k, v) -> put(k, v) }
+            }
+            MessageCodec.write(output, Message(type, obj.toString().toByteArray()))
+        }
+
+        if (size < 0 || size > FileStreamCodec.MAX_FILE_SIZE) {
+            reply(MessageType.REJECT, "reason" to "size_exceeded")
+            return
+        }
+        val key = sessionKey ?: throw ProtocolException("No session key available")
+
+        val sink = try {
+            callback.openFileSink(transferId, name, mimeType, size)
+        } catch (e: Exception) {
+            Log.w(tag, "openFileSink failed: ${e.message}")
+            null
+        }
+        if (sink == null) {
+            reply(MessageType.REJECT, "reason" to "storage_unavailable")
+            return
+        }
+
+        val nonce = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val receiver = TcpImageReceiver(
+            expectedSize = 0,
+            allowedSenderIp = null,
+            tcpNonce = nonce,
+            noConnectionTimeoutMs = 30_000,
+            transferTimeoutMs = 60_000,
+        )
+        val serverInfo = try {
+            receiver.start()
+        } catch (e: Exception) {
+            sink.abort()
+            reply(MessageType.ERROR, "code" to "server_start_failed")
+            return
+        }
+        reply(
+            MessageType.ACCEPT,
+            "tcpHost" to serverInfo.host,
+            "tcpPort" to serverInfo.port,
+            "tcpNonce" to nonce.joinToString("") { "%02x".format(it) },
+        )
+
+        Thread({
+            var socket: java.net.Socket? = null
+            try {
+                socket = receiver.acceptClient()
+                receiver.close()
+                val input = java.io.BufferedInputStream(socket.getInputStream(), 64 * 1024)
+                FileStreamCodec.receive(input, size, key, sink.output) { received ->
+                    callback.onFileProgress(transferId, name, received, size, outbound = false)
+                }
+                val location = sink.commit()
+                try {
+                    socket.getOutputStream().write(FileStreamCodec.ACK_OK)
+                    socket.getOutputStream().flush()
+                } catch (_: Exception) {}
+                callback.onFileReceived(transferId, name, mimeType, location)
+            } catch (e: Exception) {
+                Log.w(tag, "File receive failed: ${e.message}")
+                sink.abort()
+                try {
+                    socket?.getOutputStream()?.write(FileStreamCodec.ACK_FAIL)
+                    socket?.getOutputStream()?.flush()
+                } catch (_: Exception) {}
+                callback.onFileReceiveFailed(transferId, name, e.message ?: "Transfer failed")
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
+                receiver.close()
+            }
+        }, "file-receive").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -685,6 +943,7 @@ class Session(
             sessionKey = null
             try { input.close() } catch (_: Exception) {}
             try { output.close() } catch (_: Exception) {}
+            failQueuedFiles("Disconnected")
         }
     }
 
@@ -778,6 +1037,9 @@ class Session(
             json.put("auth", authHex)
         }
 
+        // Optional capabilities understood by this client (ignored by older peers)
+        json.put("features", JSONArray().put("file"))
+
         // Include settings if available
         settingsProvider?.let { sp ->
             val settings = JSONObject()
@@ -800,6 +1062,9 @@ class Session(
             throw VersionMismatchException(version)
         }
         remoteName = if (json.has("name")) json.getString("name") else null
+        val features = json.optJSONArray("features")
+        remoteSupportsFiles = features != null &&
+            (0 until features.length()).any { features.optString(it) == "file" }
 
         // Validate ephemeral key
         val ekHex = json.optString("ek", "")
@@ -884,6 +1149,17 @@ class Session(
     }
 
     companion object {
+        /** Strip path components and control characters so a peer can't escape the download folder. */
+        fun sanitizeFileName(raw: String): String {
+            val base = raw.substringAfterLast('/').substringAfterLast('\\')
+            val cleaned = base.filter { it >= ' ' && it != ':' && it != '\u007f' }.trim().trimStart('.')
+            val limited = if (cleaned.length > 180) {
+                val ext = cleaned.substringAfterLast('.', "")
+                if (ext.isNotEmpty() && ext.length <= 10) cleaned.take(170) + "." + ext else cleaned.take(180)
+            } else cleaned
+            return limited.ifEmpty { "file" }
+        }
+
         internal fun sha256Hex(data: ByteArray): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             return digest.digest(data).joinToString("") { "%02x".format(it) }
@@ -903,4 +1179,12 @@ interface SessionCallback {
     fun onImageRejected(reason: String) {}
     fun onImageSendFailed(reason: String) {}
     fun isDeviceAwake(): Boolean = true
+
+    // File transfer (all may be called from background threads)
+    fun openFileSink(transferId: String, name: String, mimeType: String, size: Long): InboundFileSink? = null
+    fun onFileProgress(transferId: String, name: String, bytes: Long, total: Long, outbound: Boolean) {}
+    fun onFileSent(transferId: String, name: String) {}
+    fun onFileSendFailed(transferId: String, name: String, reason: String) {}
+    fun onFileReceived(transferId: String, name: String, mimeType: String, location: String?) {}
+    fun onFileReceiveFailed(transferId: String, name: String, reason: String) {}
 }

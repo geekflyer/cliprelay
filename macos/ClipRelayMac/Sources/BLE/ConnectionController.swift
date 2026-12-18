@@ -119,6 +119,15 @@ protocol ConnectionControllerDelegate: AnyObject {
     func didSyncClipboard(hash: String)
     func didChangeImageSyncSetting(enabled: Bool)
     func imageTransferFailed(reason: String)
+    func fileTransferProgress(transferId: String, name: String, bytes: Int64, total: Int64, outbound: Bool, peer: String?)
+    func fileTransferFinished(transferId: String, name: String, outbound: Bool, location: URL?, error: String?, peer: String?)
+    func fileTransferNotice(title: String, message: String)
+}
+
+extension ConnectionControllerDelegate {
+    func fileTransferProgress(transferId: String, name: String, bytes: Int64, total: Int64, outbound: Bool, peer: String?) {}
+    func fileTransferFinished(transferId: String, name: String, outbound: Bool, location: URL?, error: String?, peer: String?) {}
+    func fileTransferNotice(title: String, message: String) {}
 }
 
 // MARK: - ConnectionController
@@ -202,6 +211,12 @@ class ConnectionController: NSObject {
     // MARK: Pending
 
     private var pendingClipboard: Data?
+
+    // MARK: Files (queue-only)
+
+    /// Temporary outbound files (zipped folders) by transferId, deleted when all sends end.
+    private var outboundTempFiles: [String: URL] = [:]
+    private var tempFileUseCount: [URL: Int] = [:]
 
     // MARK: - Init
 
@@ -713,6 +728,103 @@ extension ConnectionController {
                 guard imageSyncEnabled(for: device.token) else { continue }
                 device.state.session?.sendImage(data, contentType: contentType)
             }
+        }
+    }
+
+    // MARK: Files
+
+    /// Send files (or folders, which are zipped) to every connected phone. Safe from any thread.
+    func sendFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let prepared = OutboundFilePreparer.prepare(urls)
+            self?.queue.async { self?.enqueueFiles(prepared) }
+        }
+    }
+
+    private func enqueueFiles(_ files: [PreparedFile]) {
+        func notice(_ title: String, _ message: String) {
+            DispatchQueue.main.async { [weak self] in
+                self?.delegate?.fileTransferNotice(title: title, message: message)
+            }
+        }
+        guard !files.isEmpty else {
+            notice("Nothing to send", "The selected items could not be read.")
+            return
+        }
+        let ready = devices.values.compactMap { device -> Session? in
+            guard device.state.isReady else { return nil }
+            return device.state.session
+        }
+        let targets = ready.filter { $0.remoteSupportsFiles }
+        if targets.isEmpty {
+            if ready.isEmpty {
+                notice("No phone connected", "Open ClipRelay on your Android phone and keep it nearby, then try again.")
+            } else {
+                notice("Update ClipRelay on your phone", "The Android app on your phone is too old to receive files.")
+            }
+            files.filter(\.isTemporary).forEach {
+                try? FileManager.default.removeItem(at: $0.url.deletingLastPathComponent())
+            }
+            return
+        }
+        for file in files {
+            for session in targets {
+                let transferId = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+                let url = file.url
+                let queued = session.sendFile(OutboundFile(
+                    transferId: transferId, name: file.name, mimeType: file.mimeType, size: file.size,
+                    open: { try FileHandle(forReadingFrom: url) }
+                ))
+                let peer = session.remoteName
+                if queued {
+                    if file.isTemporary {
+                        outboundTempFiles[transferId] = url
+                        tempFileUseCount[url, default: 0] += 1
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.delegate?.fileTransferProgress(transferId: transferId, name: file.name, bytes: 0,
+                                                             total: file.size, outbound: true, peer: peer)
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.delegate?.fileTransferFinished(transferId: transferId, name: file.name, outbound: true,
+                                                             location: nil, error: "Disconnected", peer: peer)
+                    }
+                }
+            }
+            if file.isTemporary && tempFileUseCount[file.url, default: 0] == 0 {
+                try? FileManager.default.removeItem(at: file.url.deletingLastPathComponent())
+            }
+        }
+        log("Queued \(files.count) file(s) to \(targets.count) device(s)")
+    }
+
+    fileprivate func handleFileProgress(transferId: String, name: String, bytes: Int64, total: Int64, outbound: Bool, peer: String?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.delegate?.fileTransferProgress(transferId: transferId, name: name, bytes: bytes, total: total,
+                                                 outbound: outbound, peer: peer)
+        }
+    }
+
+    fileprivate func handleFileFinished(transferId: String, name: String, outbound: Bool, location: URL?, error: String?, peer: String?) {
+        if let error {
+            log("File \(outbound ? "send" : "receive") failed: \(name) — \(error)")
+        } else {
+            log("File \(outbound ? "sent" : "received"): \(name)")
+        }
+        if outbound, let temp = outboundTempFiles.removeValue(forKey: transferId) {
+            let remaining = (tempFileUseCount[temp] ?? 1) - 1
+            if remaining <= 0 {
+                tempFileUseCount.removeValue(forKey: temp)
+                try? FileManager.default.removeItem(at: temp.deletingLastPathComponent())
+            } else {
+                tempFileUseCount[temp] = remaining
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.delegate?.fileTransferFinished(transferId: transferId, name: name, outbound: outbound,
+                                                 location: location, error: error, peer: peer)
         }
     }
 
@@ -1255,6 +1367,15 @@ class SessionAdapter: NSObject, SessionDelegate {
         super.init()
     }
 
+    /// Dispatch a block on the controller's queue regardless of generation. File transfers run
+    /// over TCP and outlive BLE reconnects, so their results must always be delivered.
+    private func dispatchAlways(_ work: @escaping (ConnectionController) -> Void) {
+        controller?.queue.async { [weak controller] in
+            guard let controller else { return }
+            work(controller)
+        }
+    }
+
     /// Dispatch a block on the controller's queue, guarded by generation.
     private func dispatch(_ work: @escaping (ConnectionController) -> Void) {
         controller?.queue.async { [weak controller, generation] in
@@ -1304,5 +1425,64 @@ class SessionAdapter: NSObject, SessionDelegate {
 
     func session(_ session: Session, alreadyHasHash hash: String) -> Bool {
         return lastTextHash == hash
+    }
+
+    // MARK: File transfer
+
+    private let progressLock = NSLock()
+    private var lastProgressAt: [String: TimeInterval] = [:]
+
+    func session(_ session: Session, openFileSinkFor transferId: String, name: String, mimeType: String, size: Int64) -> InboundFileSink? {
+        do {
+            let sink = try DownloadsFileSink(name: name)
+            let peer = session.remoteName
+            dispatchAlways { $0.handleFileProgress(transferId: transferId, name: name, bytes: 0, total: size, outbound: false, peer: peer) }
+            return sink
+        } catch {
+            return nil
+        }
+    }
+
+    func session(_ session: Session, fileProgress transferId: String, name: String, bytes: Int64, total: Int64, outbound: Bool) {
+        // Throttle: at most ~4 UI updates per second per transfer
+        let now = ProcessInfo.processInfo.systemUptime
+        progressLock.lock()
+        let last = lastProgressAt[transferId] ?? 0
+        let due = now - last >= 0.25 || bytes >= total
+        if due { lastProgressAt[transferId] = now }
+        progressLock.unlock()
+        guard due else { return }
+        let peer = session.remoteName
+        dispatchAlways { $0.handleFileProgress(transferId: transferId, name: name, bytes: bytes, total: total, outbound: outbound, peer: peer) }
+    }
+
+    private func finishProgress(_ transferId: String) {
+        progressLock.lock()
+        lastProgressAt.removeValue(forKey: transferId)
+        progressLock.unlock()
+    }
+
+    func session(_ session: Session, fileSent transferId: String, name: String) {
+        finishProgress(transferId)
+        let peer = session.remoteName
+        dispatchAlways { $0.handleFileFinished(transferId: transferId, name: name, outbound: true, location: nil, error: nil, peer: peer) }
+    }
+
+    func session(_ session: Session, fileSendFailed transferId: String, name: String, reason: String) {
+        finishProgress(transferId)
+        let peer = session.remoteName
+        dispatchAlways { $0.handleFileFinished(transferId: transferId, name: name, outbound: true, location: nil, error: reason, peer: peer) }
+    }
+
+    func session(_ session: Session, fileReceived transferId: String, name: String, location: URL?) {
+        finishProgress(transferId)
+        let peer = session.remoteName
+        dispatchAlways { $0.handleFileFinished(transferId: transferId, name: name, outbound: false, location: location, error: nil, peer: peer) }
+    }
+
+    func session(_ session: Session, fileReceiveFailed transferId: String, name: String, reason: String) {
+        finishProgress(transferId)
+        let peer = session.remoteName
+        dispatchAlways { $0.handleFileFinished(transferId: transferId, name: name, outbound: false, location: nil, error: reason, peer: peer) }
     }
 }

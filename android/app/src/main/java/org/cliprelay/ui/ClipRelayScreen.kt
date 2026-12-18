@@ -111,6 +111,7 @@ fun ClipRelayScreen(
     onHelpClick: () -> Unit = {},
     onSupportLinkClick: (String) -> Unit = {},
     onShareLogsClick: (String) -> Unit = {},
+    onSendFilesClick: () -> Unit = {},
 ) {
     val isConnected = state is AppState.Paired && state.anyConnected
     val isPaired = state !is AppState.Unpaired
@@ -216,6 +217,7 @@ fun ClipRelayScreen(
                     onImageSyncSettingChanged = onImageSyncSettingChanged,
                     onAutoCopyFixClick = onAutoCopyFixClick,
                     onOtpRelaySettingChanged = onOtpRelaySettingChanged,
+                    onSendFilesClick = onSendFilesClick,
                     footer = {
                         FooterSection(
                             isPaired = isPaired,
@@ -385,6 +387,7 @@ private fun MainCard(
     onImageSyncSettingChanged: (Boolean) -> Unit = {},
     onAutoCopyFixClick: () -> Unit = {},
     onOtpRelaySettingChanged: (Boolean) -> Unit = {},
+    onSendFilesClick: () -> Unit = {},
     footer: @Composable () -> Unit = {}
 ) {
     val isPaired = state !is AppState.Unpaired
@@ -619,6 +622,11 @@ private fun MainCard(
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                 }
+                SendFilesButton(
+                    enabled = isConnected,
+                    onClick = onSendFilesClick
+                )
+                Spacer(modifier = Modifier.height(12.dp))
                 MacListSection(
                     macs = macs,
                     onForgetMacClick = onForgetMacClick,
@@ -701,6 +709,43 @@ private fun PairingStatusRow(
 }
 
 // ─── Paired Mac List ─────────────────────────────────────────────────────────
+@Composable
+private fun SendFilesButton(enabled: Boolean, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Button(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Aqua,
+                contentColor = Teal,
+                disabledContainerColor = Color(0x1400FFD5),
+                disabledContentColor = Teal.copy(alpha = 0.4f)
+            )
+        ) {
+            Text(
+                text = "Send files to Mac",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(vertical = 4.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = if (enabled) "Or use Share → ClipRelay from any app. Files from your Mac land in Downloads/ClipRelay."
+                   else "Connect to your Mac to send files (both devices on the same Wi‑Fi).",
+            fontSize = 11.sp,
+            color = Teal.copy(alpha = 0.5f),
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
 @Composable
 private fun MacListSection(
     macs: List<PairedMacUi>,

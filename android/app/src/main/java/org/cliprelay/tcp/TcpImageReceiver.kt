@@ -35,6 +35,25 @@ class TcpImageReceiver(
      * or throws [TcpTransferException] on error/timeout/cancel.
      */
     fun receive(): ByteArray {
+        val client = acceptClient()
+        try {
+            return readExactly(client.getInputStream(), expectedSize)
+        } catch (e: TcpTransferException) {
+            throw e
+        } catch (e: Exception) {
+            if (cancelled.get()) throw TcpTransferException("Transfer cancelled")
+            throw TcpTransferException("Receive failed: ${e.message}", e)
+        } finally {
+            try { client.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Blocks until an allowed sender connects and passes nonce (or IP) validation.
+     * Returns the connected socket with [transferTimeoutMs] as its read timeout,
+     * positioned right after the nonce preamble. The caller owns the socket.
+     */
+    fun acceptClient(): Socket {
         val server = serverSocket ?: throw TcpTransferException("Server not started")
 
         try {
@@ -51,42 +70,34 @@ class TcpImageReceiver(
                     throw TcpTransferException("No connection within ${noConnectionTimeoutMs}ms", e)
                 }
 
-                try {
-                    if (tcpNonce != null) {
-                        // Nonce-based validation: read first 16 bytes and constant-time compare
-                        client.soTimeout = transferTimeoutMs
-                        val receivedNonce = try {
-                            readExactly(client.getInputStream(), 16)
-                        } catch (e: Exception) {
-                            client.close()
-                            continue
-                        }
-                        // Constant-time comparison
-                        var mismatch: Int = 0
-                        for (i in 0 until 16) {
-                            mismatch = mismatch or (receivedNonce[i].toInt() xor tcpNonce[i].toInt())
-                        }
-                        if (mismatch != 0) {
-                            client.close()
-                            continue
-                        }
-                    } else {
-                        // TODO(2026-05-01): Remove IP validation fallback — all clients should support tcpNonce by now
-                        val remoteIp = (client.remoteSocketAddress as? InetSocketAddress)
-                            ?.address?.hostAddress
-
-                        if (allowedSenderIp != null && remoteIp != allowedSenderIp) {
-                            client.close()
-                            continue
-                        }
+                client.soTimeout = transferTimeoutMs
+                if (tcpNonce != null) {
+                    // Nonce-based validation: read first 16 bytes and constant-time compare
+                    val receivedNonce = try {
+                        readExactly(client.getInputStream(), 16)
+                    } catch (e: Exception) {
+                        try { client.close() } catch (_: Exception) {}
+                        continue
                     }
+                    var mismatch = 0
+                    for (i in 0 until 16) {
+                        mismatch = mismatch or (receivedNonce[i].toInt() xor tcpNonce[i].toInt())
+                    }
+                    if (mismatch != 0) {
+                        try { client.close() } catch (_: Exception) {}
+                        continue
+                    }
+                } else {
+                    // TODO(2026-05-01): Remove IP validation fallback — all clients should support tcpNonce by now
+                    val remoteIp = (client.remoteSocketAddress as? InetSocketAddress)
+                        ?.address?.hostAddress
 
-                    client.soTimeout = transferTimeoutMs
-                    val data = readExactly(client.getInputStream(), expectedSize)
-                    return data
-                } finally {
-                    try { client.close() } catch (_: Exception) {}
+                    if (allowedSenderIp != null && remoteIp != allowedSenderIp) {
+                        try { client.close() } catch (_: Exception) {}
+                        continue
+                    }
                 }
+                return client
             }
 
             throw TcpTransferException("No valid connection after $maxConnections attempts")

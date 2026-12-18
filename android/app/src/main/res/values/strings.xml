@@ -61,4 +61,7 @@
     <string name="support_share_logs">Share Logs</string>
     <string name="share_logs_chooser_title">Share ClipRelay logs</string>
     <string name="share_logs_failed">Could not prepare logs to share: %1$s</string>
+    <string name="shortcut_send_files_short">Send files</string>
+    <string name="shortcut_send_files_long">Send files to Mac</string>
+    <string name="share_target_label">ClipRelay</string>
 </resources>

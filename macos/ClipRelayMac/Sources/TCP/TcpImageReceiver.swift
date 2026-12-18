@@ -79,6 +79,15 @@ final class TcpImageReceiver {
     }
 
     func receive() throws -> Data {
+        let clientFd = try acceptClient()
+        defer { close(clientFd) }
+        return try readExactly(fd: clientFd, size: expectedSize)
+    }
+
+    /// Blocks until an allowed sender connects and passes nonce (or IP) validation.
+    /// Returns the connected socket (receive timeout = transferTimeoutMs), positioned
+    /// right after the nonce preamble. The caller owns (and must close) the fd.
+    func acceptClient() throws -> Int32 {
         guard serverFd >= 0 else {
             throw TcpTransferError.serverNotStarted
         }
@@ -164,15 +173,7 @@ final class TcpImageReceiver {
 
             // Set transfer timeout
             setReceiveTimeout(fd: clientFd, ms: transferTimeoutMs)
-
-            do {
-                let data = try readExactly(fd: clientFd, size: expectedSize)
-                close(clientFd)
-                return data
-            } catch {
-                close(clientFd)
-                throw error
-            }
+            return clientFd
         }
 
         throw TcpTransferError.noValidConnection(maxAttempts: maxConnections)
