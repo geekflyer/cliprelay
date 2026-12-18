@@ -96,6 +96,14 @@ extension UpdaterDriverDelegate: UNUserNotificationCenterDelegate {
            availableUpdateVersion != nil {
             Self.bringSparkleDialogToFront()
         }
+        let content = response.notification.request.content
+        if content.categoryIdentifier == ReceiveNotificationManager.fileReceivedCategory,
+           let path = content.userInfo[ReceiveNotificationManager.filePathKey] as? String {
+            let url = URL(fileURLWithPath: path)
+            DispatchQueue.main.async {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
         completionHandler()
     }
 
@@ -106,7 +114,8 @@ extension UpdaterDriverDelegate: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if notification.request.identifier == updateNotificationID {
+        if notification.request.identifier == updateNotificationID
+            || notification.request.identifier.hasPrefix("file-") {
             completionHandler([.banner, .sound])
         } else {
             completionHandler([])

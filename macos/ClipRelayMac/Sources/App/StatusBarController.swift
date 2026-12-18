@@ -6,8 +6,10 @@ import QuartzCore
 import Sparkle
 import UserNotifications
 
-final class StatusBarController {
+final class StatusBarController: NSObject, NSWindowDelegate {
     var onPairNewDeviceRequested: (() -> Void)?
+    /// Files chosen via the menu or dropped on the menu bar icon.
+    var onSendFilesRequested: (([URL]) -> Void)?
     var onForgetDeviceRequested: ((String) -> Void)?
     var onToggleLaunchAtLogin: (() -> Void)?
     var isLaunchAtLoginEnabled: (() -> Bool)?
@@ -37,11 +39,86 @@ final class StatusBarController {
     private var baseStatusBarImage: NSImage?
     private var syncPulseTimer: Timer?
 
+    /// Active file transfers shown at the top of the menu, keyed by transferId.
+    private var fileTransferLines: [String: String] = [:]
+    private var fileTransferOrder: [String] = []
+    private var fileTransferItems: [String: NSMenuItem] = [:]
+
     init(updaterController: SPUStandardUpdaterController) {
         self.updaterController = updaterController
+        super.init()
         baseStatusBarImage = loadStatusBarIcon()
         updateStatusBarIcon()
         renderMenu()
+        installDropTarget()
+    }
+
+    // MARK: - Drag & drop onto the menu bar icon
+
+    /// NSWindow forwards dragging-destination calls to its delegate, which lets the
+    /// status item accept dropped files without subclassing the button.
+    private func installDropTarget() {
+        guard let window = statusItem.button?.window else { return }
+        window.registerForDraggedTypes([.fileURL])
+        window.delegate = self
+    }
+
+    private func droppedFileURLs(_ sender: NSDraggingInfo) -> [URL] {
+        let objects = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        )
+        return (objects as? [URL]) ?? []
+    }
+
+    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !droppedFileURLs(sender).isEmpty, isDeviceConnected?() == true else { return [] }
+        statusItem.button?.highlight(true)
+        return .copy
+    }
+
+    func draggingExited(_ sender: NSDraggingInfo?) {
+        statusItem.button?.highlight(false)
+    }
+
+    func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        statusItem.button?.highlight(false)
+        let urls = droppedFileURLs(sender)
+        guard !urls.isEmpty else { return false }
+        onSendFilesRequested?(urls)
+        return true
+    }
+
+    // MARK: - File transfer status
+
+    /// Show/update a transfer line at the top of the menu; nil removes it.
+    func setFileTransferStatus(id: String, text: String?) {
+        if let text {
+            if fileTransferLines[id] == nil { fileTransferOrder.append(id) }
+            fileTransferLines[id] = text
+            if let item = fileTransferItems[id] {
+                item.title = text
+                return
+            }
+        } else {
+            guard fileTransferLines.removeValue(forKey: id) != nil else { return }
+            fileTransferOrder.removeAll { $0 == id }
+        }
+        renderMenu()
+    }
+
+    @objc
+    private func handleSendFiles() {
+        let panel = NSOpenPanel()
+        panel.title = "Send to Android"
+        panel.prompt = "Send"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            onSendFilesRequested?(panel.urls)
+        }
     }
 
     private func loadStatusBarIcon() -> NSImage? {
@@ -203,6 +280,19 @@ final class StatusBarController {
 
     private func renderMenu() {
         menu.removeAllItems()
+        fileTransferItems.removeAll()
+
+        if !fileTransferOrder.isEmpty {
+            for id in fileTransferOrder {
+                guard let line = fileTransferLines[id] else { continue }
+                let item = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                item.image = NSImage(systemSymbolName: "arrow.left.arrow.right.circle", accessibilityDescription: "transfer")
+                fileTransferItems[id] = item
+                menu.addItem(item)
+            }
+            menu.addItem(NSMenuItem.separator())
+        }
 
         if let bluetoothWarning {
             let hasAction = bluetoothWarningAction != nil
@@ -224,6 +314,19 @@ final class StatusBarController {
         }
 
         renderTrustedDevicesSection()
+        menu.addItem(NSMenuItem.separator())
+
+        let connected = isDeviceConnected?() ?? false
+        let sendFilesItem = NSMenuItem(
+            title: "Send Files to Android\u{2026}",
+            action: connected ? #selector(handleSendFiles) : nil,
+            keyEquivalent: "o"
+        )
+        sendFilesItem.target = self
+        sendFilesItem.isEnabled = connected
+        sendFilesItem.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "send files")
+        sendFilesItem.toolTip = "Tip: right-click files in Finder \u{2192} Services \u{2192} Send to Android with ClipRelay, or drop files on the menu bar icon."
+        menu.addItem(sendFilesItem)
         menu.addItem(NSMenuItem.separator())
 
         let pairItem = NSMenuItem(

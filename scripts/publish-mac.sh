@@ -195,11 +195,17 @@ fi
 # ── 1. Re-sign with Developer ID ──
 
 echo "==> Signing with Developer ID + hardened runtime"
-codesign --force --deep --sign "$SIGNING_IDENTITY" \
-    --entitlements "$ENTITLEMENTS" \
-    --options runtime \
-    --timestamp \
-    "$APP_DIR"
+# Inside-out (no --deep on the app): --deep would re-sign the share extension with the
+# app's entitlements and drop its required sandbox entitlement.
+SIGN_FLAGS=(--force --sign "$SIGNING_IDENTITY" --options runtime --timestamp)
+codesign "${SIGN_FLAGS[@]}" --deep "$APP_DIR/Contents/Frameworks/Sparkle.framework"
+SHARE_APPEX="$APP_DIR/Contents/PlugIns/ClipRelayShare.appex"
+if [[ -d "$SHARE_APPEX" ]]; then
+  codesign "${SIGN_FLAGS[@]}" \
+      --entitlements "$ROOT_DIR/macos/ClipRelayShare/ClipRelayShare.entitlements" \
+      "$SHARE_APPEX"
+fi
+codesign "${SIGN_FLAGS[@]}" --entitlements "$ENTITLEMENTS" "$APP_DIR"
 echo "Signing complete."
 
 codesign -dvv "$APP_DIR" 2>&1 | grep -E "Authority|TeamIdentifier"

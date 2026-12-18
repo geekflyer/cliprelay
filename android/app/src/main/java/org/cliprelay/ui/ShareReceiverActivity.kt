@@ -1,6 +1,8 @@
 package org.cliprelay.ui
 
-// Handles Android share-sheet intents to send shared text or images to the connected Mac.
+// Handles Android share-sheet intents: text goes to the Mac clipboard, files (any type,
+// single or multiple) are transferred to the Mac's Downloads folder. A single image goes
+// to the Mac clipboard instead when Image Sync is enabled.
 
 import android.content.Intent
 import android.net.Uri
@@ -11,6 +13,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import org.cliprelay.R
+import org.cliprelay.pairing.PairingStore
 import org.cliprelay.service.ClipRelayService
 import java.io.File
 
@@ -18,14 +21,52 @@ class ShareReceiverActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (intent?.action == Intent.ACTION_SEND) {
-            when {
-                intent.type?.startsWith("image/") == true -> handleImageShare()
-                intent.type?.startsWith("text/") == true -> handleTextShare()
+        val isTextWithBody = intent?.action == Intent.ACTION_SEND &&
+            intent.type?.startsWith("text/") == true &&
+            !intent.getStringExtra(Intent.EXTRA_TEXT).isNullOrBlank()
+        val streams = if (isTextWithBody) emptyList() else sharedStreams()
+        if (streams.isNotEmpty()) {
+            val singleImage = intent?.action == Intent.ACTION_SEND &&
+                intent.type?.startsWith("image/") == true &&
+                streams.size == 1
+            if (singleImage && PairingStore(this).isRichMediaEnabled()) {
+                handleImageShare()
+                finish()
+            } else {
+                // Keep the activity (and its URI grant) alive until the files are opened.
+                FileShareForwarder.forward(this, streams) { finish() }
             }
+            return
+        }
+
+        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
+            handleTextShare()
         }
 
         finish()
+    }
+
+    private fun sharedStreams(): List<Uri> {
+        val i = intent ?: return emptyList()
+        return when (i.action) {
+            Intent.ACTION_SEND -> {
+                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list: List<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION") i.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list.orEmpty()
+            }
+            else -> emptyList()
+        }
     }
 
     private fun handleTextShare() {

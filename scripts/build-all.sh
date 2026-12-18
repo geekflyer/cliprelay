@@ -114,6 +114,9 @@ build_mac() {
     exit 1
   fi
 
+  # ── Share extension (Finder/App "Share" menu → Send to Android) ──
+  build_share_extension "$app_dir" "$binary_path"
+
   # Copy app icon and menu bar icon into Resources
   local resources_src="$MAC_PROJECT_DIR/Resources"
   if [[ -f "$resources_src/AppIcon.icns" ]]; then
@@ -148,10 +151,49 @@ build_mac() {
   <string>${MAC_BUILD_NUMBER}</string>
   <key>ClipRelayGitHash</key>
   <string>${GIT_HASH}</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>ClipRelay sends files and images directly to your paired phone over your local Wi-Fi network.</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>ClipRelay uses Bluetooth Low Energy to discover and sync clipboard text with your paired Android devices.</string>
   <key>LSUIElement</key>
   <true/>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>org.cliprelay.mac.send</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>cliprelay</string>
+      </array>
+    </dict>
+  </array>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key>
+        <string>Send to Android with ClipRelay</string>
+      </dict>
+      <key>NSMessage</key>
+      <string>sendFilesToAndroid</string>
+      <key>NSPortName</key>
+      <string>ClipRelay</string>
+      <key>NSRequiredContext</key>
+      <dict/>
+      <key>NSSendTypes</key>
+      <array>
+        <string>public.file-url</string>
+      </array>
+      <key>NSSendFileTypes</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+  </array>
   <key>SUFeedURL</key>
   <string>https://updates.cliprelay.org/appcast.xml</string>
   <key>SUScheduledCheckInterval</key>
@@ -162,28 +204,96 @@ build_mac() {
 PLIST
 
   # ── Sign with entitlements + hardened runtime ──
+  # Inside-out: Sparkle (deep, so its nested helpers get our identity — otherwise
+  # hardened runtime refuses to load it with "different Team IDs"), then the share
+  # extension with its own sandbox entitlements, then the app itself (no --deep, which
+  # would strip the extension's entitlements).
   local entitlements_path="$ROOT_DIR/macos/ClipRelayMac/Resources/ClipRelay.entitlements"
+  local share_entitlements="$ROOT_DIR/macos/ClipRelayShare/ClipRelayShare.entitlements"
   local dev_id="Developer ID Application: Christian Theilemann (B66YFKPUA8)"
+  local sign_id="-"
+  local sign_flags=(--force --options runtime)
   if security find-identity -v -p codesigning 2>/dev/null | grep -q "$dev_id"; then
     echo "Signing with Developer ID + hardened runtime..."
-    codesign --force --deep --sign "$dev_id" \
-        --entitlements "$entitlements_path" \
-        --options runtime \
-        --timestamp \
-        "$app_dir"
+    sign_id="$dev_id"
+    sign_flags+=(--timestamp)
   else
     echo "Developer ID not found, signing ad-hoc with hardened runtime..."
-    # --deep so the bundled Sparkle.framework is re-signed ad-hoc too. Without it the
-    # framework keeps its original Team ID and hardened runtime refuses to load it
-    # ("different Team IDs"), crashing the app on launch.
-    codesign --force --deep --sign - \
-        --entitlements "$entitlements_path" \
-        --options runtime \
-        "$app_dir"
   fi
+  codesign "${sign_flags[@]}" --deep --sign "$sign_id" "$app_dir/Contents/Frameworks/Sparkle.framework"
+  if [[ -d "$app_dir/Contents/PlugIns/ClipRelayShare.appex" ]]; then
+    codesign "${sign_flags[@]}" --sign "$sign_id" \
+        --entitlements "$share_entitlements" \
+        "$app_dir/Contents/PlugIns/ClipRelayShare.appex"
+  fi
+  codesign "${sign_flags[@]}" --sign "$sign_id" \
+      --entitlements "$entitlements_path" \
+      "$app_dir"
   echo "Code signing complete."
 
   echo "macOS app bundle created: $app_dir"
+}
+
+build_share_extension() {
+  local app_dir="$1"
+  local main_binary="$2"
+  local src_dir="$ROOT_DIR/macos/ClipRelayShare"
+  local appex="$app_dir/Contents/PlugIns/ClipRelayShare.appex"
+  # Match the main binary's architecture(s)
+  local archs
+  archs=$(lipo -archs "$main_binary")
+  mkdir -p "$appex/Contents/MacOS"
+  local slices=()
+  for arch in $archs; do
+    local out="$DIST_DIR/.share-$arch"
+    swiftc -O -module-name ClipRelayShare -parse-as-library -application-extension \
+      -target "$arch-apple-macos13.0" \
+      -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
+      -framework Cocoa \
+      -Xlinker -e -Xlinker _NSExtensionMain \
+      "$src_dir/ShareViewController.swift" -o "$out"
+    slices+=("$out")
+  done
+  lipo -create "${slices[@]}" -output "$appex/Contents/MacOS/ClipRelayShare"
+  rm -f "${slices[@]}"
+
+  cat > "$appex/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>ClipRelayShare</string>
+  <key>CFBundleDisplayName</key>
+  <string>Send to Android</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.cliprelay.mac.share</string>
+  <key>CFBundleExecutable</key>
+  <string>ClipRelayShare</string>
+  <key>CFBundlePackageType</key>
+  <string>XPC!</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${MAC_VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${MAC_BUILD_NUMBER}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.share-services</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>ShareViewController</string>
+    <key>NSExtensionAttributes</key>
+    <dict>
+      <key>NSExtensionActivationRule</key>
+      <string>SUBQUERY(extensionItems, \$item, SUBQUERY(\$item.attachments, \$att, ANY \$att.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url").@count >= 1).@count >= 1</string>
+    </dict>
+  </dict>
+</dict>
+</plist>
+PLIST
+  echo "Share extension built: $appex"
 }
 
 build_android() {

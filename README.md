@@ -22,6 +22,7 @@ Copy on one device, paste on the other. ClipRelay syncs your clipboard between A
 - **No cloud, no servers** — your clipboard data never leaves the connection between your devices
 - **Text clipboard** — up to 100 KiB per transfer over BLE
 - **Image sync** *(experimental)* — transfer images (PNG/JPEG, up to 10 MB) between devices over a temporary local WiFi connection, with BLE for signaling. Both devices must be on the same WiFi network.
+- **File sharing** — send any file (or folder, zipped automatically) between Android and Mac over your local Wi‑Fi, end-to-end encrypted, with BLE for signaling. Right-click in Finder on the Mac, Share → ClipRelay on Android.
 - **Auto-copy on Android** *(experimental)* — automatically detects when you copy text on Android and syncs it to your Mac, no manual sharing needed. Uses Android's accessibility service.
 
 ## Install
@@ -72,6 +73,17 @@ The app auto-updates itself after install (via Sparkle), so `brew upgrade` is no
 ### Image sync *(experimental)*
 
 Image transfer uses a temporary TCP connection over your local WiFi (not Bluetooth) for speed. Both devices must be on the same WiFi network. Enable "Image Sync" in the paired device settings on both devices. When you copy an image on your Mac or share one from Android, it transfers encrypted over your local network — still AES-256-GCM encrypted, still no cloud.
+
+### File sharing
+
+Both devices must be on the same Wi‑Fi network (the file travels over a direct, encrypted TCP connection; Bluetooth is only used to set it up). No setting needs to be enabled.
+
+- **Mac → Android:** right-click files or folders in Finder → **Share → Send to Android**, or **Services → Send to Android with ClipRelay**. You can also drop files on the ClipRelay menu bar icon, or use **Send Files to Android…** in its menu. Folders are zipped. Files land in **Downloads/ClipRelay** on the phone; tap the notification to open.
+- **Android → Mac:** in any app, **Share → ClipRelay** (one or many files), tap **Send files to Mac** in the app, or long-press the ClipRelay icon → **Send files**. Files land in **~/Downloads** on the Mac; click the notification to reveal them in Finder.
+
+Transfers stream in 256 KiB AES-256-GCM chunks (session key from the BLE handshake) with a SHA-256 check of the whole file, so large files (up to 4 GB) don't need to fit in memory. Progress shows in the Android notification shade and at the top of the Mac menu.
+
+If **Image sync** is enabled, sharing a single image from Android still goes to the Mac clipboard as before; everything else is saved as a file.
 
 ### Auto-copy on Android *(experimental)*
 

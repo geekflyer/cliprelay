@@ -17,9 +17,37 @@ object TcpImageSender {
         sourceIp: String? = null,
         connectTimeoutMs: Int = 3000,
     ) {
+        var socket: Socket? = null
+        try {
+            socket = connect(host, port, sourceIp, connectTimeoutMs)
+            val out = socket.getOutputStream()
+            if (nonce != null) {
+                out.write(nonce)
+            }
+            out.write(data)
+            out.flush()
+        } catch (e: TcpTransferException) {
+            throw e
+        } catch (e: Exception) {
+            throw TcpTransferException("Failed to send: ${e.message}", e)
+        } finally {
+            try { socket?.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Opens a TCP connection to [host]:[port]. When [sourceIp] is provided, binds to it first
+     * so the connection leaves via the LAN interface even when a VPN owns the default route.
+     * The caller owns the returned socket.
+     */
+    fun connect(
+        host: String,
+        port: Int,
+        sourceIp: String? = null,
+        connectTimeoutMs: Int = 3000,
+    ): Socket {
         val socket = Socket()
         try {
-            // Bind to LAN interface to bypass VPN routing
             if (sourceIp != null) {
                 try {
                     socket.bind(InetSocketAddress(sourceIp, 0))
@@ -28,16 +56,11 @@ object TcpImageSender {
                 }
             }
             socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
-            val out = socket.getOutputStream()
-            if (nonce != null) {
-                out.write(nonce)
-            }
-            out.write(data)
-            out.flush()
+            socket.tcpNoDelay = true
+            return socket
         } catch (e: Exception) {
-            throw TcpTransferException("Failed to send: ${e.message}", e)
-        } finally {
             try { socket.close() } catch (_: Exception) {}
+            throw TcpTransferException("Failed to connect: ${e.message}", e)
         }
     }
 }

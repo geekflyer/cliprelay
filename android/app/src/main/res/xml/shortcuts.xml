@@ -2,6 +2,18 @@
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <share-target android:targetClass="org.cliprelay.ui.ShareReceiverActivity">
         <data android:mimeType="text/plain" />
+        <data android:mimeType="*/*" />
         <category android:name="org.cliprelay.category.SEND_TO_MAC" />
     </share-target>
+    <shortcut
+        android:shortcutId="send_files"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_send_files_short"
+        android:shortcutLongLabel="@string/shortcut_send_files_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="org.cliprelay"
+            android:targetClass="org.cliprelay.ui.SendFilesActivity" />
+    </shortcut>
 </shortcuts>

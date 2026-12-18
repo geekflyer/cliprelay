@@ -337,6 +337,9 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, "No app available to open this link", Toast.LENGTH_SHORT).show()
                     }
                 },
+                onSendFilesClick = {
+                    startActivity(Intent(this, SendFilesActivity::class.java))
+                },
                 onShareLogsClick = { bleState ->
                     shareLogs(bleState)
                 },

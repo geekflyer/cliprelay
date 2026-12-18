@@ -455,6 +455,44 @@ final class SessionTests: XCTestCase {
         cleanupManual(env)
     }
 
+    func testEndToEndFileTransferOverTcp() throws {
+        let env = createPairedSessions(sharedSecretHex: testSharedSecret)
+        let readyExpectation = expectation(description: "Both ready")
+        readyExpectation.expectedFulfillmentCount = 2
+        let sentExpectation = expectation(description: "File sent")
+        let receivedExpectation = expectation(description: "File received")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let source = dir.appendingPathComponent("source.bin")
+        let content = Data((0..<(FileStreamCodec.chunkSize * 2 + 777)).map { UInt8(($0 * 13) % 256) })
+        try content.write(to: source)
+        let inbox = dir.appendingPathComponent("inbox")
+
+        env.macDelegate.onReady = { _ in readyExpectation.fulfill() }
+        env.androidDelegate.onReady = { _ in readyExpectation.fulfill() }
+        env.androidDelegate.fileSinkFactory = { name in try? DownloadsFileSink(name: name, directory: inbox) }
+        var receivedURL: URL?
+        env.androidDelegate.onFileReceived = { _, url in receivedURL = url; receivedExpectation.fulfill() }
+        env.macDelegate.onFileSent = { _ in sentExpectation.fulfill() }
+        env.macDelegate.onFileSendFailed = { _, reason in XCTFail("send failed: \(reason)") }
+
+        startBothSessions(env)
+        wait(for: [readyExpectation], timeout: 5.0)
+        XCTAssertTrue(env.macSession.remoteSupportsFiles)
+
+        let queued = env.macSession.sendFile(OutboundFile(
+            transferId: "t1", name: "../evil/My Report.bin", mimeType: "application/octet-stream",
+            size: Int64(content.count), open: { try FileHandle(forReadingFrom: source) }
+        ))
+        XCTAssertTrue(queued)
+        wait(for: [receivedExpectation, sentExpectation], timeout: 15.0)
+        XCTAssertEqual(receivedURL?.lastPathComponent, "My Report.bin")
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(receivedURL)), content)
+        cleanup(env)
+    }
+
     func testV2EndToEndClipboardTransfer() {
         let env = createPairedSessions(sharedSecretHex: testSharedSecret)
         let readyExpectation = expectation(description: "Both ready")
@@ -1659,6 +1697,26 @@ final class TestSessionDelegate: SessionDelegate {
     }
     func session(_ session: Session, imageSendFailed reason: String) {
         onImageSendFailed(session, reason)
+    }
+
+    var fileSinkFactory: (String) -> InboundFileSink? = { _ in nil }
+    var onFileSent: (String) -> Void = { _ in }
+    var onFileSendFailed: (String, String) -> Void = { _, _ in }
+    var onFileReceived: (String, URL?) -> Void = { _, _ in }
+    var onFileReceiveFailed: (String, String) -> Void = { _, _ in }
+
+    func session(_ session: Session, openFileSinkFor transferId: String, name: String, mimeType: String, size: Int64) -> InboundFileSink? {
+        fileSinkFactory(name)
+    }
+    func session(_ session: Session, fileSent transferId: String, name: String) { onFileSent(transferId) }
+    func session(_ session: Session, fileSendFailed transferId: String, name: String, reason: String) {
+        onFileSendFailed(transferId, reason)
+    }
+    func session(_ session: Session, fileReceived transferId: String, name: String, location: URL?) {
+        onFileReceived(name, location)
+    }
+    func session(_ session: Session, fileReceiveFailed transferId: String, name: String, reason: String) {
+        onFileReceiveFailed(name, reason)
     }
 }
 

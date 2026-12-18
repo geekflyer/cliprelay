@@ -74,6 +74,8 @@ class ClipRelayService : Service(), L2capServerCallback {
         const val ACTION_ACCESSIBILITY_COPY_DETECTED = "org.cliprelay.action.ACCESSIBILITY_COPY_DETECTED"
         const val ACTION_SEND_CONFIG_UPDATE = "org.cliprelay.action.SEND_CONFIG_UPDATE"
         const val ACTION_PUSH_IMAGE = "org.cliprelay.action.PUSH_IMAGE"
+        const val ACTION_PUSH_FILES = "org.cliprelay.action.PUSH_FILES"
+        const val EXTRA_FILE_TOKEN = "extra_file_token"
         const val EXTRA_IMAGE_PATH = "extra_image_path"
         const val EXTRA_MIME_TYPE = "extra_mime_type"
         const val ACTION_RICH_MEDIA_SETTING_CHANGED = "org.cliprelay.action.RICH_MEDIA_SETTING_CHANGED"
@@ -132,6 +134,9 @@ class ClipRelayService : Service(), L2capServerCallback {
     private lateinit var clipboardWriter: ClipboardWriter
     private lateinit var clipboardSettingsStore: ClipboardSettingsStore
     private lateinit var pairingStore: PairingStore
+    private lateinit var fileNotifier: FileTransferNotifier
+    /** Outbound file sources keyed by transferId, released when each transfer ends. */
+    private val outboundFileSources = java.util.concurrent.ConcurrentHashMap<String, SharedFileSource>()
     private val reviewPromptStore by lazy { ReviewPromptStore(this) }
     private val executor = Executors.newSingleThreadExecutor()
     private val clipboardAutoClearHandler = Handler(Looper.getMainLooper())
@@ -193,6 +198,20 @@ class ClipRelayService : Service(), L2capServerCallback {
             handleImageReceived(data, contentType, hash)
         override fun onImageSendFailed(reason: String) = handleImageSendFailed(reason)
         override fun isDeviceAwake(): Boolean = isDeviceAwakeNow()
+
+        private fun peerName(): String? = session?.remoteName
+        override fun openFileSink(transferId: String, name: String, mimeType: String, size: Long) =
+            openInboundFileSink(transferId, name, mimeType, size, peerName())
+        override fun onFileProgress(transferId: String, name: String, bytes: Long, total: Long, outbound: Boolean) =
+            fileNotifier.progress(transferId, name, bytes, total, outbound, peerName())
+        override fun onFileSent(transferId: String, name: String) =
+            handleFileSendFinished(transferId, name, null, peerName())
+        override fun onFileSendFailed(transferId: String, name: String, reason: String) =
+            handleFileSendFinished(transferId, name, reason, peerName())
+        override fun onFileReceived(transferId: String, name: String, mimeType: String, location: String?) =
+            handleFileReceived(transferId, name, mimeType, location, peerName())
+        override fun onFileReceiveFailed(transferId: String, name: String, reason: String) =
+            fileNotifier.failed(transferId, name, reason, outbound = false)
     }
 
     private fun readySessions(): List<SessionHandle> =
@@ -236,6 +255,7 @@ class ClipRelayService : Service(), L2capServerCallback {
         clipboardWriter = ClipboardWriter(this)
         clipboardSettingsStore = ClipboardSettingsStore(this)
         pairingStore = PairingStore(this)
+        fileNotifier = FileTransferNotifier(this)
 
         loadPairingState()
         DebugSmokeProbe.reset(this)
@@ -344,6 +364,13 @@ class ClipRelayService : Service(), L2capServerCallback {
                     executor.execute {
                         pushImageToMac(imagePath, mimeType)
                     }
+                }
+            }
+            ACTION_PUSH_FILES -> {
+                val token = intent.getStringExtra(EXTRA_FILE_TOKEN)
+                val sources = token?.let { PendingFileRegistry.take(it) }
+                if (!sources.isNullOrEmpty()) {
+                    executor.execute { pushFilesToMac(sources) }
                 }
             }
             ACTION_PUSH_TEXT -> {
@@ -786,6 +813,86 @@ class ClipRelayService : Service(), L2capServerCallback {
 
         targets.forEach { it.session?.sendImage(imageData, mimeType) }
         Log.w(TAG, "Queued image for send to ${targets.size} Mac(s) (${imageData.size} bytes, $mimeType)")
+    }
+
+    // ── Files ─────────────────────────────────────────────────────────
+
+    private fun pushFilesToMac(sources: List<SharedFileSource>) {
+        try {
+            val ready = readySessions()
+            val targets = ready.filter { it.session?.remoteSupportsFiles == true }
+            if (targets.isEmpty()) {
+                val (title, text) = if (ready.isEmpty()) {
+                    "Not connected to Mac" to "Open ClipRelay on your Mac and keep both devices nearby, then try again."
+                } else {
+                    "Update ClipRelay on your Mac" to "Your Mac app is too old to receive files. Install the latest ClipRelay on your Mac."
+                }
+                fileNotifier.message(title, text)
+                return
+            }
+            for (source in sources) {
+                for (target in targets) {
+                    val session = target.session ?: continue
+                    val transferId = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+                    source.retain()
+                    outboundFileSources[transferId] = source
+                    val queued = session.sendFile(
+                        org.cliprelay.protocol.OutboundFile(
+                            transferId = transferId,
+                            name = source.name,
+                            mimeType = source.mimeType,
+                            size = source.size,
+                            open = { source.openStream() },
+                        )
+                    )
+                    if (queued) {
+                        fileNotifier.progress(transferId, source.name, 0, source.size, outbound = true, peer = session.remoteName)
+                    } else {
+                        outboundFileSources.remove(transferId)?.release()
+                        fileNotifier.failed(transferId, source.name, "Disconnected from Mac", outbound = true)
+                    }
+                }
+            }
+            Log.w(TAG, "Queued ${sources.size} file(s) for ${targets.size} Mac(s)")
+        } finally {
+            // Drop the creator's reference; in-flight transfers keep their own.
+            sources.forEach { it.release() }
+        }
+    }
+
+    private fun handleFileSendFinished(transferId: String, name: String, error: String?, peer: String?) {
+        outboundFileSources.remove(transferId)?.release()
+        if (error == null) {
+            Log.w(TAG, "File sent: $name")
+            fileNotifier.sent(transferId, name, peer)
+            sendClipboardTransferBroadcast(fromMac = false)
+        } else {
+            Log.w(TAG, "File send failed: $name — $error")
+            fileNotifier.failed(transferId, name, error, outbound = true)
+        }
+    }
+
+    private fun openInboundFileSink(
+        transferId: String,
+        name: String,
+        mimeType: String,
+        size: Long,
+        peer: String?,
+    ): org.cliprelay.protocol.InboundFileSink? {
+        return try {
+            val sink = DownloadsFileSink(this, name, mimeType)
+            fileNotifier.progress(transferId, name, 0, size, outbound = false, peer = peer)
+            sink
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not create download for $name", e)
+            null
+        }
+    }
+
+    private fun handleFileReceived(transferId: String, name: String, mimeType: String, location: String?, peer: String?) {
+        Log.w(TAG, "File received: $name -> $location")
+        fileNotifier.received(transferId, name, mimeType, location, peer)
+        sendClipboardTransferBroadcast(fromMac = true)
     }
 
     // ── Pairing ────────────────────────────────────────────────────────

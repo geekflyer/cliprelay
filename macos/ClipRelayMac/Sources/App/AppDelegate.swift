@@ -70,6 +70,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarController.onPairNewDeviceRequested = { [weak self] in
             self?.startPairing()
         }
+        statusBarController.onSendFilesRequested = { [weak self] urls in
+            self?.sendFiles(urls)
+        }
         statusBarController.onForgetDeviceRequested = { [weak self] token in
             self?.forgetDevice(token: token)
         }
@@ -126,6 +129,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start monitoring
         clipboardMonitor?.start()
 
+        // Finder right-click → Services → "Send to Android with ClipRelay"
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+
         // Refresh trusted device list in the menu
         refreshTrustedPeersMenu()
 
@@ -178,6 +185,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // reopening the app from Finder/Launchpad shows the entry UI.
         showEntryUI()
         return true
+    }
+
+    /// Files opened with ClipRelay ("Open With", drag onto the app icon) and
+    /// cliprelay://send?path=… links are sent to the connected phone(s).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        var files: [URL] = []
+        for url in urls {
+            if url.isFileURL {
+                files.append(url)
+            } else if url.scheme == "cliprelay", url.host == "send",
+                      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+                files += items.filter { $0.name == "path" }.compactMap { $0.value }.map { URL(fileURLWithPath: $0) }
+            }
+        }
+        sendFiles(files)
+    }
+
+    // MARK: - File sending
+
+    /// Sends files to the connected phone(s). When invoked right after launch (Services,
+    /// Share menu) the BLE link may still be coming up, so wait briefly for it.
+    private func sendFiles(_ urls: [URL], attempt: Int = 0) {
+        guard !urls.isEmpty else { return }
+        guard connectionController?.isConnected == true else {
+            if attempt < 15 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    self?.sendFiles(urls, attempt: attempt + 1)
+                }
+            } else {
+                notificationManager.postNotice(
+                    title: "No phone connected",
+                    message: "Open ClipRelay on your Android phone and keep it nearby, then try again."
+                )
+            }
+            return
+        }
+        connectionController.sendFiles(urls)
+    }
+
+    /// NSServices handler (NSMessage = sendFilesToAndroid in Info.plist).
+    @objc func sendFilesToAndroid(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>?) {
+        let urls = (pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        if urls.isEmpty {
+            error?.pointee = "No files to send" as NSString
+            return
+        }
+        sendFiles(urls)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -443,5 +497,30 @@ extension AppDelegate: ConnectionControllerDelegate {
 
     func imageTransferFailed(reason: String) {
         // Logged by ConnectionController
+    }
+
+    func fileTransferProgress(transferId: String, name: String, bytes: Int64, total: Int64, outbound: Bool, peer: String?) {
+        let pct = total > 0 ? Int((Double(bytes) / Double(total)) * 100) : 100
+        let verb = outbound ? "Sending" : "Receiving"
+        let size = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+        statusBarController.setFileTransferStatus(id: transferId, text: "\(verb) \(name) — \(pct)% of \(size)")
+    }
+
+    func fileTransferFinished(transferId: String, name: String, outbound: Bool, location: URL?, error: String?, peer: String?) {
+        statusBarController.setFileTransferStatus(id: transferId, text: nil)
+        if let error {
+            notificationManager.postFileFailed(name: name, outbound: outbound, reason: error)
+            return
+        }
+        statusBarController.flashSyncIndicator()
+        if outbound {
+            notificationManager.postFileSent(name: name, peer: peer)
+        } else {
+            notificationManager.postFileReceived(name: name, location: location, peer: peer)
+        }
+    }
+
+    func fileTransferNotice(title: String, message: String) {
+        notificationManager.postNotice(title: title, message: message)
     }
 }

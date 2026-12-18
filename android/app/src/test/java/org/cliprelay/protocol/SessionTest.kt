@@ -623,6 +623,91 @@ class SessionTest {
         cleanup(env)
     }
 
+    // ── File transfer ────────────────────────────────────────────────
+
+    @Test
+    fun `both peers advertise file transfer support`() {
+        val (env) = createPairedSessions(testSharedSecret)
+        val readyLatch = CountDownLatch(2)
+        env.macCallback.onReady = { readyLatch.countDown() }
+        env.androidCallback.onReady = { readyLatch.countDown() }
+        startBothSessions(env)
+        assertTrue(readyLatch.await(5, TimeUnit.SECONDS))
+        assertTrue(env.macSession.remoteSupportsFiles)
+        assertTrue(env.androidSession.remoteSupportsFiles)
+        cleanup(env)
+    }
+
+    @Test
+    fun `end-to-end file transfer streams over TCP and verifies`() {
+        val (env) = createPairedSessions(testSharedSecret)
+        val readyLatch = CountDownLatch(2)
+        env.macCallback.onReady = { readyLatch.countDown() }
+        env.androidCallback.onReady = { readyLatch.countDown() }
+
+        // Spans several chunks, with a partial last chunk
+        val content = ByteArray(org.cliprelay.tcp.FileStreamCodec.CHUNK_SIZE * 3 + 12345)
+        java.util.Random(7).nextBytes(content)
+        val sink = MemorySink()
+        val receivedLatch = CountDownLatch(1)
+        val sentLatch = CountDownLatch(1)
+        var receivedName: String? = null
+        env.androidCallback.fileSink = { _, _, size ->
+            assertEquals(content.size.toLong(), size)
+            sink
+        }
+        env.androidCallback.onFileReceived = { name, _, _ -> receivedName = name; receivedLatch.countDown() }
+        env.macCallback.onFileSent = { sentLatch.countDown() }
+        env.macCallback.onFileSendFailed = { _, reason -> fail("send failed: $reason") }
+
+        startBothSessions(env)
+        assertTrue(readyLatch.await(5, TimeUnit.SECONDS))
+
+        val queued = env.macSession.sendFile(
+            OutboundFile("t1", "../../evil/report.pdf", "application/pdf", content.size.toLong()) {
+                java.io.ByteArrayInputStream(content)
+            }
+        )
+        assertTrue(queued)
+        assertTrue("receiver should get file", receivedLatch.await(15, TimeUnit.SECONDS))
+        assertTrue("sender should get ack", sentLatch.await(15, TimeUnit.SECONDS))
+        assertTrue(sink.committed)
+        assertArrayEquals(content, sink.buffer.toByteArray())
+        assertEquals("report.pdf", receivedName)
+        cleanup(env)
+    }
+
+    @Test
+    fun `file offer rejected when receiver cannot store it`() {
+        val (env) = createPairedSessions(testSharedSecret)
+        val readyLatch = CountDownLatch(2)
+        env.macCallback.onReady = { readyLatch.countDown() }
+        env.androidCallback.onReady = { readyLatch.countDown() }
+        val failedLatch = CountDownLatch(1)
+        env.androidCallback.fileSink = { _, _, _ -> null }
+        env.macCallback.onFileSendFailed = { _, _ -> failedLatch.countDown() }
+
+        startBothSessions(env)
+        assertTrue(readyLatch.await(5, TimeUnit.SECONDS))
+        env.macSession.sendFile(OutboundFile("t2", "a.txt", "text/plain", 3) { java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3)) })
+        assertTrue(failedLatch.await(10, TimeUnit.SECONDS))
+        cleanup(env)
+    }
+
+    @Test
+    fun `sanitizeFileName strips paths and control characters`() {
+        assertEquals("passwd", Session.sanitizeFileName("../../etc/passwd"))
+        assertEquals("b.txt", Session.sanitizeFileName("a\\b.txt"))
+        assertEquals("file", Session.sanitizeFileName(""))
+        assertEquals("file", Session.sanitizeFileName("..."))
+        assertEquals("hidden", Session.sanitizeFileName(".hidden"))
+        assertEquals("ab.txt", Session.sanitizeFileName("a\u0000b.txt"))
+        val long = "x".repeat(300) + ".pdf"
+        val cleaned = Session.sanitizeFileName(long)
+        assertTrue(cleaned.length <= 181)
+        assertTrue(cleaned.endsWith(".pdf"))
+    }
+
     // ── Pairing + v2 handshake integration test ─────────────────────
 
     @Test
@@ -1971,6 +2056,32 @@ class SessionTest {
         override fun onImageRejected(reason: String) =
             onImageRejected.invoke(reason)
         override fun isDeviceAwake(): Boolean = deviceAwake
+
+        var fileSink: ((String, String, Long) -> InboundFileSink?) = { _, _, _ -> null }
+        var onFileSent: (String) -> Unit = {}
+        var onFileSendFailed: (String, String) -> Unit = { _, _ -> }
+        var onFileReceived: (String, String, String?) -> Unit = { _, _, _ -> }
+        var onFileReceiveFailed: (String, String) -> Unit = { _, _ -> }
+
+        override fun openFileSink(transferId: String, name: String, mimeType: String, size: Long) =
+            fileSink(name, mimeType, size)
+        override fun onFileSent(transferId: String, name: String) = onFileSent.invoke(transferId)
+        override fun onFileSendFailed(transferId: String, name: String, reason: String) =
+            onFileSendFailed.invoke(transferId, reason)
+        override fun onFileReceived(transferId: String, name: String, mimeType: String, location: String?) =
+            onFileReceived.invoke(name, mimeType, location)
+        override fun onFileReceiveFailed(transferId: String, name: String, reason: String) =
+            onFileReceiveFailed.invoke(name, reason)
+    }
+
+    /** In-memory file sink for tests. */
+    class MemorySink : InboundFileSink {
+        val buffer = java.io.ByteArrayOutputStream()
+        @Volatile var committed = false
+        @Volatile var aborted = false
+        override val output: java.io.OutputStream = buffer
+        override fun commit(): String { committed = true; return "mem://file" }
+        override fun abort() { aborted = true }
     }
 
     /** In-memory settings provider for tests. */
